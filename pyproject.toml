@@ -1,0 +1,44 @@
+[project]
+name = "hermes-notimux"
+version = "0.1.0"
+description = "Routing-neutral Hermes Agent platform plugin for notimux MCP Events"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Typograph Technologies" }]
+keywords = ["hermes", "notimux", "mcp", "events", "notifications"]
+dependencies = ["httpx>=0.27"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["notimux"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/typographtech/hermes-notimux"
+Issues = "https://github.com/typographtech/hermes-notimux/issues"
+Documentation = "https://github.com/typographtech/hermes-notimux/tree/main/docs"
+
+[project.entry-points."hermes_agent.plugins"]
+notimux = "notimux"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

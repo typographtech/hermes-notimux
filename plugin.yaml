@@ -1,0 +1,36 @@
+name: notimux
+label: Notimux
+kind: platform
+version: 0.1.0
+description: >
+  Receive notimux MCP Events in Hermes over outbound stream or poll transport.
+  The connector is content-blind and routing-neutral: every local subscription
+  binds an event source, an explicit delivery target, and an independent cursor.
+author: Typograph Technologies
+requires_env:
+  - name: NOTIMUX_URL
+    description: "notimux MCP endpoint, for example https://hooks.example.com/mcp"
+    prompt: "notimux MCP URL"
+    password: false
+  - name: NOTIMUX_TOKEN
+    description: "notimux account bearer token (ntmx_...)"
+    prompt: "notimux token"
+    password: true
+optional_env:
+  - name: NOTIMUX_TRANSPORT
+    description: "Preferred transport: auto, stream, or poll (default auto)"
+    prompt: "Transport"
+    password: false
+  - name: NOTIMUX_HEARTBEAT_MS
+    description: "Requested push heartbeat in milliseconds (default 30000)"
+    prompt: "Heartbeat milliseconds"
+    password: false
+  - name: NOTIMUX_MAX_SUBSCRIPTIONS
+    description: "Maximum local subscriptions for this profile (default 64)"
+    prompt: "Maximum subscriptions"
+    password: false
+provides_tools:
+  - notimux_subscribe
+  - notimux_unsubscribe
+  - notimux_list_subscriptions
+  - notimux_status
