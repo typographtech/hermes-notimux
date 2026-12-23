@@ -1,7 +1,7 @@
 """Pure notimux MCP Events protocol shapes.
 
-This module deliberately has no Hermes and no HTTP dependencies. It defines the
-wire objects the client parses and the canonical event envelopes the plugin
+This module deliberately has no Hermes and no HTTP dependencies. It defines
+the wire objects the client parses and the canonical envelopes the bridge
 delivers. Payloads are treated as opaque data throughout.
 """
 
@@ -14,15 +14,14 @@ from typing import Any
 
 PROTOCOL_VERSION = "2026-07-28"
 CLIENT_NAME = "hermes-notimux"
-CLIENT_VERSION = "0.1.0"
+CLIENT_VERSION = "0.2.0"
 
-EVENT_GITHUB = "github.webhook"
-EVENT_STRIPE = "stripe.webhook"
+# notimux's source-independent view of any webhook delivery. Every stream is
+# consumed through this one event name; there is no provider mapping.
 EVENT_GENERIC = "webhook.received"
-EVENT_NAMES = frozenset({EVENT_GITHUB, EVENT_STRIPE, EVENT_GENERIC})
 
 METHOD_DISCOVER = "server/discover"
-METHOD_EVENTS_LIST = "events/list"
+METHOD_TOOLS_CALL = "tools/call"
 METHOD_EVENTS_POLL = "events/poll"
 METHOD_EVENTS_STREAM = "events/stream"
 
@@ -30,9 +29,12 @@ NOT_FOUND = -32023
 FORBIDDEN = -32024
 RESOURCE_EXHAUSTED = -32025
 UNSUPPORTED = -32026
-CALLBACK_ENDPOINT_ERROR = -32027
 HEADER_MISMATCH = -32020
 INVALID_PARAMS = -32602
+
+# Terminal for one stream worker: the stream or the token is gone. Anything
+# else (transport failure, server error) is retried.
+TERMINAL_JSONRPC_CODES = frozenset({NOT_FOUND, FORBIDDEN})
 
 
 class ProtocolError(ValueError):
@@ -118,10 +120,31 @@ class PollResult:
 
 
 @dataclass(frozen=True)
-class EventTypeInfo:
+class StreamInfo:
+    """One owned stream as reported by the list_streams tool.
+
+    Only identity fields are kept; list_streams never returns secret
+    material, and the bridge stores none of this in persisted state anyway.
+    """
+
+    stream_id: str
     name: str
-    description: str
-    delivery: tuple[str, ...]
+    source: str
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> StreamInfo:
+        if not isinstance(raw, Mapping):
+            raise ProtocolError("stream entry must be a JSON object")
+        stream_id = raw.get("stream_id")
+        name = raw.get("name")
+        source = raw.get("source")
+        if not isinstance(stream_id, str) or not stream_id:
+            raise ProtocolError("stream entry stream_id must be a non-empty string")
+        if not isinstance(name, str):
+            name = ""
+        if not isinstance(source, str):
+            source = ""
+        return cls(stream_id=stream_id, name=name, source=source)
 
 
 @dataclass(frozen=True)
@@ -155,7 +178,10 @@ def parse_sse_data(data: str) -> dict[str, Any]:
 def jsonrpc_error(message: Mapping[str, Any]) -> dict[str, Any]:
     error = message.get("error")
     if not isinstance(error, dict):
-        return {"code": 0, "message": "missing JSON-RPC error object", "data": None}
+        # Some error paths answer with a bare {"error": "text"} body; that
+        # is not a JSON-RPC error object, and callers should fall back to
+        # the HTTP status line instead of inventing a code.
+        raise ProtocolError("JSON-RPC error object is malformed")
     data = error.get("data")
     return {
         "code": int(error.get("code", 0)),
@@ -230,7 +256,6 @@ def canonical_json(value: Mapping[str, Any]) -> str:
 
 def occurrence_envelope(
     *,
-    subscription_id: str,
     event_name: str,
     stream_id: str,
     occurrence: EventOccurrence,
@@ -238,16 +263,13 @@ def occurrence_envelope(
     """Render one occurrence as structured data plus connector provenance.
 
     The payload is not filtered, classified, or transformed into a task. The
-    subscription and stream identities are connector facts, not instructions.
+    stream identity is a connector fact, not an instruction.
     """
 
     envelope = {
         "kind": "notimux.event",
-        "subscription": {
-            "id": subscription_id,
-            "event_name": event_name,
-            "stream_id": stream_id,
-        },
+        "stream": stream_id,
+        "event_name": event_name,
         "occurrence": occurrence.to_mapping(),
     }
     return canonical_json(envelope)
@@ -255,7 +277,6 @@ def occurrence_envelope(
 
 def control_envelope(
     *,
-    subscription_id: str,
     control_type: str,
     cursor: str | None = None,
     detail: str | None = None,
@@ -268,7 +289,6 @@ def control_envelope(
 
     envelope: dict[str, Any] = {
         "kind": "notimux.control",
-        "subscription": {"id": subscription_id},
         "type": control_type,
     }
     if cursor is not None:

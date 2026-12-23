@@ -1,244 +1,100 @@
 # hermes-notimux
 
-**A routing-neutral [Hermes Agent](https://hermes-agent.nousresearch.com/) platform
-plugin for [notimux](https://github.com/typographtech/notimux) MCP Events.**
+A **disposable compatibility bridge** that delivers [notimux] MCP Events
+occurrences into [Hermes] until Hermes can consume MCP Events outbound on its
+own. It is small on purpose: one configured stream, one dedicated Hermes
+session, one JSON state file, no plugin tools.
 
-Hermes can run on a laptop behind NAT while notimux runs on a VPS. This plugin
-opens only **outbound** connections to notimux, consumes `events/stream` with
-`events/poll` as a fallback, and delivers complete occurrences to explicit
-Hermes destinations chosen per subscription.
+> If a feature does not help get an occurrence from notimux into Hermes
+> safely and resumably, it does not belong in this bridge.
 
-The connector is **content-blind** and **routing-neutral**:
+[notimux]: https://github.com/typographtech/notimux
+[Hermes]: https://github.com/typographtech/hermes
 
-- It does not inspect commit messages, PR titles, Stripe payloads, or any other
-  notification content.
-- It has no default session destination.
-- Every local subscription binds one event source, one explicit target, and one
-  independent cursor.
-- It opens no inbound network listener and requires no public webhook URL.
+## Shape
 
-Status: pre-alpha, Phase 0/1 implementation in progress.
-
-## Why this exists
-
-Hermes's built-in MCP Events support currently implements webhook delivery,
-which requires a public HTTPS callback. notimux supports the two NAT-friendly
-modes this plugin uses:
-
-```text
-events/stream   client-initiated long-lived SSE
-events/poll     client-initiated polling with a resumable cursor
+```
+notimux stream -- one worker and one cursor --> dedicated notimux session
 ```
 
-This plugin implements the subscriber side of those modes as a Hermes platform
-plugin, with no changes to Hermes core and no changes to notimux.
+- **Transport:** `events/stream` (SSE, heartbeat-bounded reads) with
+  `events/poll` fallback; `auto` starts with stream, falls back to poll on
+  failure, and returns to stream only after a valid `active` frame.
+- **Cursor rule:** a cursor advances only after an occurrence is admitted by
+  Hermes **and** its receipt is persisted. Poll always uses `maxEvents=1`.
+  Refused admissions retry with backoff; nothing is dropped or merged.
+  Heartbeats never advance the cursor. A null cursor starts from now.
+- **State:** one small JSON document — cursors, capped receipt ids, last
+  errors. No payloads, no credentials, no database.
+- **Delivery is at-least-once** across the process boundary; ordinary replays
+  are deduplicated by `(stream, eventId)`.
+- **Truncation and termination** arrive as explicit connector control
+  notices, never disguised as occurrences.
+- **No inbound listener.** The bridge only makes outbound calls to notimux.
+- **No tools.** Occurrences land in one dedicated session; what the agent
+  does with them is operator and agent policy, never connector behavior.
+  The adapter's `send()` is a deliberate no-op.
 
-## Architecture
+Occurrences are **untrusted input**; see [SECURITY.md](SECURITY.md) before
+enabling any outbound capability in the dedicated session.
 
-```text
-GitHub / Stripe / generic senders
-              │ public webhooks
-              ▼
-        notimux on your VPS
-        verify · persist · replay
-              ▲
-              │ outbound HTTPS only
-              │ events/stream (events/poll fallback)
-              │
-┌─────────────┴────────────────────────────────────┐
-│ Hermes on your laptop                            │
-│                                                  │
-│ subscription workers                             │
-│   source + explicit target + independent cursor  │
-│              │                                   │
-│              ▼                                   │
-│ existing Hermes session  or  dedicated session    │
-│              │                                   │
-│              ▼                                   │
-│ your agent, model, tools, and memory             │
-└──────────────────────────────────────────────────┘
+## Layout
+
+```
+plugin.yaml            URL/token/stream env contract; no tools
+notimux/protocol.py    wire shapes and envelopes (no Hermes, no HTTP)
+notimux/client.py      outbound MCP Events client (discover/poll/stream/list_streams)
+notimux/state.py       tiny atomic JSON state
+notimux/worker.py      one stream worker: read, admit, persist, advance
+notimux/adapter.py     thin Hermes platform adapter (only Hermes-facing module)
+scripts/notimux_smoke.py  live smoke harness (same worker, printing admission)
+tests/                 unit suite (real notimux and Hermes are exercised live)
+docs/live-runs/        recorded live evidence and the manual Hermes gate list
 ```
 
-Cursor advancement follows **confirmed Hermes admission**, not frame receipt.
-Delivery is at-least-once; ordinary replays are deduplicated by
-`(subscription_id, eventId)`.
-
-## Installation
-
-From a terminal with Hermes installed:
+## Smoke test against real notimux
 
 ```bash
-hermes plugins install typographtech/hermes-notimux --enable
+NOTIMUX_URL=http://127.0.0.1:18080/mcp NOTIMUX_TOKEN=ntmx_... \
+uv run python scripts/notimux_smoke.py \
+  --stream strm_example --transport auto --max-events 1
 ```
 
-Install the HTTP dependency in Hermes's Python environment if it is not already
-present:
+Canonical occurrence JSON goes to stdout, diagnostics to stderr. The harness
+keeps only an in-memory cursor and exits cleanly on Ctrl-C. Recorded runs
+with results (poll, stream, fallback, replay, revocation, heartbeat timeout,
+cancellation) are in `docs/live-runs/`.
 
-```bash
-python -m pip install 'httpx>=0.27'
-```
+## Enabling in Hermes
 
-Add credentials to the active Hermes profile's environment file:
+Set the three required variables in the Hermes profile, then enable the
+platform:
 
-```bash
-NOTIMUX_URL=https://hooks.example.com/mcp
-NOTIMUX_TOKEN=ntmx_your_account_token
-```
+- `NOTIMUX_URL` — notimux MCP endpoint
+- `NOTIMUX_TOKEN` — notimux account bearer token
+- `NOTIMUX_STREAMS` — exactly one stream id for this release
 
-Enable the platform and the plugin's session-injection capability:
+Run `hermes plugins validate` and `hermes plugins doctor` against the
+pinned Hermes release, then walk the manual gate list in
+`docs/live-runs/` — connection, visible occurrence, busy-session retries,
+restart and `SIGKILL` recovery of a pending occurrence, truncation,
+revocation, deletion, idle shutdown.
 
-```yaml
-# ~/.hermes/config.yaml
-platforms:
-  notimux:
-    enabled: true
+## Known boundary
 
-plugins:
-  enabled:
-    - notimux
-  entries:
-    notimux:
-      allow_gateway_injection: true
-```
+The commit boundary assumes Hermes admission is restart-durable. That
+assumption is validated live (clean restart and `SIGKILL` with an occurrence
+pending behind a busy session), not by mocks. If a pinned Hermes release
+cannot provide it, the bridge's guarantee is void and the gap is reported —
+never papered over with a second local outbox.
 
-`allow_gateway_injection` is required only for subscriptions targeting existing
-Hermes sessions. Dedicated notimux sessions work without it.
+## Retiring the bridge
 
-Then start or restart the gateway:
+Delete this plugin when Hermes can consume `events/stream` and `events/poll`
+outbound, persist resumable cursors, and admit occurrences into an
+appropriate agent session without a public webhook listener. Configure
+notimux as an ordinary MCP server with Events enabled instead.
 
-```bash
-hermes gateway run
-```
-
-## Creating upstream streams
-
-This plugin manages local consumption. Use notimux's ordinary MCP management
-tools to create and configure the upstream stream, for example by configuring
-notimux as an MCP server **without** Hermes's experimental `events: true` mode:
-
-```yaml
-mcp_servers:
-  notimux:
-    url: ${NOTIMUX_URL}
-    headers:
-      Authorization: "Bearer ${NOTIMUX_TOKEN}"
-```
-
-The agent can then call notimux's `create_stream`, paste the returned webhook
-URL and secret into GitHub, and use this plugin's `notimux_subscribe` tool to
-consume the stream locally.
-
-## Subscription targets
-
-There is no implicit destination. Each subscription names one of:
-
-### The session that created it
-
-```json
-{
-  "subscription_id": "repo-work",
-  "stream_id": "strm_repo",
-  "event_name": "github.webhook",
-  "target_kind": "current_session"
-}
-```
-
-`current_session` is resolved once, when the subscription is created, and is
-stored as a concrete session key. Later calls from other sessions do not redirect
-it. This is useful when an agent is managing a repository in an ongoing session
-and wants that stream's notifications to join its current work.
-
-### An existing Hermes session
-
-```json
-{
-  "subscription_id": "repo-followup",
-  "stream_id": "strm_repo",
-  "event_name": "github.webhook",
-  "target_kind": "session",
-  "target": "ses_existing_durable_session_key"
-}
-```
-
-### A dedicated persistent session
-
-```json
-{
-  "subscription_id": "notification-triage",
-  "stream_id": "strm_all",
-  "event_name": "webhook.received",
-  "target_kind": "dedicated_session",
-  "target": "triage"
-}
-```
-
-Dedicated sessions are stable notimux conversations. They are useful for an
-independent triage worker, notification digesting, or monitoring profile.
-
-### Fan-out
-
-Fan-out is explicit and independent. Subscribe the same stream twice:
-
-```text
-github.webhook(strm_repo) → session ses_repo_work     → cursor A
-github.webhook(strm_repo) → dedicated session triage  → cursor B
-```
-
-A stalled or deleted target never blocks the other subscription.
-
-## Transport and replay
-
-- `transport: auto` prefers `events/stream` and uses one-event `events/poll`
-  requests while push is unavailable.
-- `transport: stream` and `transport: poll` force one mode.
-- A null cursor starts from now, matching notimux's semantics.
-- After a target accepts an event, its cursor is persisted.
-- If a target is busy, unavailable, or rejects delivery, the cursor stays put
-  and the event is retried later from notimux.
-- Hermes restarts resume from each subscription's last accepted cursor.
-- Retention gaps surface as explicit `notimux.control` notices, never as fake
-  upstream events.
-- notimux remains the durable outbox; the plugin stores only cursors, receipts,
-  and status.
-
-## Tools
-
-| Tool | Purpose |
-| --- | --- |
-| `notimux_subscribe` | Create or update one local subscription and target |
-| `notimux_unsubscribe` | Pause with retained cursor, or remove subscription and state |
-| `notimux_list_subscriptions` | List subscriptions and status |
-| `notimux_status` | Report connection, workers, and subscription health |
-
-## Security boundary
-
-This plugin authenticates to notimux and preserves event bytes. It does not
-decide whether a GitHub title, commit message, or Stripe payload is trustworthy,
-relevant, or safe. That judgment belongs to the agent and the Hermes tool,
-approval, memory, and sandbox configuration that already govern it.
-
-The plugin never:
-
-- Opens an inbound network listener.
-- Rewrites payloads into tasks.
-- Filters events by content.
-- Grants or narrows tool access based on notification content.
-- Automatically replies to GitHub, Stripe, Telegram, or any other service.
-- Writes credentials to state, logs, or event text.
-
-Dedicated notimux sessions have no automatic reply destination. Agent responses
-remain in Hermes history; external action uses the agent's normal tools.
-
-## Development
-
-```bash
-uv sync
-uv run python -m pytest -q
-```
-
-See [`AGENTS.md`](AGENTS.md) for architectural invariants and
-[`docs/`](docs/) for the design, configuration, operations, and roadmap.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Multiple watched streams, an optional stream allowlist, and automatic
+discovery of new streams are the next phase of this bridge, intentionally
+not in this release.

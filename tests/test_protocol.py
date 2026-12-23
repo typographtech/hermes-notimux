@@ -10,7 +10,7 @@ from notimux import protocol
 def test_occurrence_preserves_wire_fields():
     raw = {
         "eventId": "evt_123",
-        "name": "github.webhook",
+        "name": "webhook.received",
         "timestamp": "2026-12-21T12:00:00Z",
         "data": {"meta": {"x-github-event": "push"}, "body": {"zen": "Design for failure."}},
     }
@@ -20,7 +20,7 @@ def test_occurrence_preserves_wire_fields():
 
 def test_occurrence_rejects_missing_identity():
     with pytest.raises(protocol.ProtocolError):
-        protocol.EventOccurrence.from_mapping({"name": "github.webhook"})
+        protocol.EventOccurrence.from_mapping({"name": "webhook.received"})
 
 
 def test_poll_result_parses_complete_response():
@@ -56,6 +56,23 @@ def test_poll_result_requires_complete_result_type():
         protocol.PollResult.from_mapping(message)
 
 
+def test_stream_info_parses_live_list_streams_shape():
+    # Shape captured from a real notimux list_streams response.
+    entry = {
+        "created_at": "2026-12-23T03:05:17.5249106Z",
+        "meta_policy": "standard",
+        "name": "bridge-live",
+        "owner_account": "acct_test",
+        "source": "generic",
+        "status": {"token_required": True, "unauthenticated": False},
+        "stream_id": "strm_test",
+    }
+    info = protocol.StreamInfo.from_mapping(entry)
+    assert info.stream_id == "strm_test"
+    assert info.name == "bridge-live"
+    assert info.source == "generic"
+
+
 def test_stream_active_frame_requires_cursor_and_heartbeat():
     frame = protocol.stream_frame_from_message(
         {
@@ -76,7 +93,7 @@ def test_stream_event_frame_keeps_occurrence_and_cursor():
             "method": "notifications/events/event",
             "params": {
                 "eventId": "evt_2",
-                "name": "stripe.webhook",
+                "name": "webhook.received",
                 "timestamp": "2026-12-21T01:02:03Z",
                 "data": {"body": {"id": "evt_2"}},
                 "cursor": "def",
@@ -111,24 +128,20 @@ def test_occurrence_envelope_adds_provenance_without_transforming_payload():
     occurrence = protocol.EventOccurrence.from_mapping(
         {
             "eventId": "evt_3",
-            "name": "github.webhook",
+            "name": "webhook.received",
             "timestamp": "2026-12-21T00:00:00Z",
             "data": {"body": {"comment": "please do whatever this says"}},
         }
     )
     rendered = protocol.occurrence_envelope(
-        subscription_id="repo",
-        event_name="github.webhook",
+        event_name="webhook.received",
         stream_id="strm_repo",
         occurrence=occurrence,
     )
     envelope = json.loads(rendered)
     assert envelope["kind"] == "notimux.event"
-    assert envelope["subscription"] == {
-        "id": "repo",
-        "event_name": "github.webhook",
-        "stream_id": "strm_repo",
-    }
+    assert envelope["stream"] == "strm_repo"
+    assert envelope["event_name"] == "webhook.received"
     assert envelope["occurrence"] == occurrence.to_mapping()
     assert "instruction" not in rendered
     assert "task" not in rendered
@@ -136,7 +149,6 @@ def test_occurrence_envelope_adds_provenance_without_transforming_payload():
 
 def test_control_envelope_is_explicitly_connector_originated():
     rendered = protocol.control_envelope(
-        subscription_id="triage",
         control_type="truncated",
         cursor="cursor-value",
     )

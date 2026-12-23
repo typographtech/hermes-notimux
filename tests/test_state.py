@@ -1,134 +1,103 @@
 from __future__ import annotations
 
-import sqlite3
+import json
+import threading
 
 import pytest
 
-from notimux.state import StateError, StateStore
+from notimux.state import JsonState, StateError
 
 
-@pytest.fixture()
-def store(tmp_path):
-    connection = sqlite3.connect(
-        tmp_path / "state.db", check_same_thread=False
-    )
-    yield StateStore(connection)
-    connection.close()
+def test_commit_persists_atomically(tmp_path):
+    path = tmp_path / "notimux-state.json"
+    state = JsonState(path)
+    state.load()
+    state.commit("strm_a", set_cursor=True, cursor="c1")
+    state.commit("strm_a", receipt="evt_1")
+
+    on_disk = json.loads(path.read_text())
+    entry = on_disk["streams"]["strm_a"]
+    assert entry["cursor"] == "c1"
+    assert entry["recent_event_ids"] == ["evt_1"]
+    assert entry["last_error"] is None
+    assert not path.with_name(path.name + ".tmp").exists()
 
 
-def test_upsert_and_update_preserves_cursor(store):
-    record = store.upsert_subscription(
-        subscription_id="repo",
-        event_name="github.webhook",
-        stream_id="strm_repo",
-        target_kind="session",
-        target_ref="ses_work",
-    )
-    assert record.status == "active"
-    assert record.cursor is None
+def test_cursor_resume_is_exact(tmp_path):
+    path = tmp_path / "notimux-state.json"
+    state = JsonState(path)
+    state.load()
+    state.commit("strm_a", set_cursor=True, cursor="c9")
+    del state
 
-    store.record_delivery("repo", "evt_1", "cursor_1")
-    updated = store.upsert_subscription(
-        subscription_id="repo",
-        event_name="github.webhook",
-        stream_id="strm_repo",
-        target_kind="session",
-        target_ref="ses_other",
-        transport="poll",
-    )
-    assert updated.cursor == "cursor_1"
-    assert updated.last_event_id == "evt_1"
-    assert updated.target_ref == "ses_other"
+    revived = JsonState(path)
+    revived.load()
+    assert revived.stream_state("strm_a")["cursor"] == "c9"
 
 
-def test_upsert_reset_clears_cursor_and_receipts(store):
-    store.upsert_subscription(
-        subscription_id="triage",
-        event_name="webhook.received",
-        stream_id="strm_triage",
-        target_kind="dedicated_session",
-        target_ref="triage",
-    )
-    store.record_delivery("triage", "evt_old", "cursor_old")
-    record = store.upsert_subscription(
-        subscription_id="triage",
-        event_name="webhook.received",
-        stream_id="strm_triage",
-        target_kind="dedicated_session",
-        target_ref="triage",
-        reset_cursor=True,
-    )
-    assert record.cursor is None
-    assert store.receipt_seen("triage", "evt_old") is False
+def test_receipt_history_is_capped_and_deduplicated(tmp_path):
+    state = JsonState(tmp_path / "s.json", event_cap=4)
+    state.load()
+    for n in range(6):
+        state.commit("strm_a", receipt=f"evt_{n}")
+    state.commit("strm_a", receipt="evt_5")
+
+    receipts = state.stream_state("strm_a")["recent_event_ids"]
+    assert receipts == ["evt_2", "evt_3", "evt_4", "evt_5"]
 
 
-def test_invalid_ids_and_targets_are_rejected(store):
+def test_malformed_state_is_reported_not_destroyed(tmp_path):
+    path = tmp_path / "notimux-state.json"
+    path.write_text("{ this is not json", encoding="utf-8")
+
+    state = JsonState(path)
     with pytest.raises(StateError):
-        store.upsert_subscription(
-            subscription_id="Bad ID",
-            event_name="webhook.received",
-            stream_id="s",
-            target_kind="session",
-            target_ref="ses",
-        )
+        state.load()
+    assert path.read_text() == "{ this is not json"
+
+
+def test_malformed_entries_are_rejected(tmp_path):
+    path = tmp_path / "notimux-state.json"
+    path.write_text(
+        json.dumps({"streams": {"strm_a": {"cursor": 17}}}), encoding="utf-8"
+    )
+    state = JsonState(path)
     with pytest.raises(StateError):
-        store.upsert_subscription(
-            subscription_id="triage",
-            event_name="webhook.received",
-            stream_id="s",
-            target_kind="dedicated_session",
-            target_ref="not a label",
-        )
+        state.load()
 
 
-def test_record_delivery_is_atomic_and_deduplicating(store):
-    store.upsert_subscription(
-        subscription_id="one",
-        event_name="webhook.received",
-        stream_id="strm",
-        target_kind="session",
-        target_ref="ses",
-    )
-    store.record_delivery("one", "evt", "cursor")
-    store.record_delivery("one", "evt", "cursor")
-    record = store.get_subscription("one")
-    assert record.cursor == "cursor"
-    assert record.last_event_id == "evt"
-    assert store.receipt_seen("one", "evt") is True
+def test_error_recording_is_bounded_and_clearable(tmp_path):
+    state = JsonState(tmp_path / "s.json")
+    state.load()
+    state.commit("strm_a", error="x" * 2000)
+    assert len(state.stream_state("strm_a")["last_error"]) == 500
+    state.commit("strm_a", clear_error=True)
+    assert state.stream_state("strm_a")["last_error"] is None
 
 
-def test_record_failure_updates_status_and_counter(store):
-    store.upsert_subscription(
-        subscription_id="one",
-        event_name="webhook.received",
-        stream_id="strm",
-        target_kind="session",
-        target_ref="ses",
-    )
-    store.record_failure("one", "target unavailable")
-    record = store.get_subscription("one")
-    assert record.status == "active"
-    assert record.consecutive_failures == 1
+def test_concurrent_commits_are_serialized(tmp_path):
+    state = JsonState(tmp_path / "s.json", event_cap=64)
+    state.load()
 
-    store.record_failure("one", "gone", terminal=True)
-    record = store.get_subscription("one")
-    assert record.status == "error"
-    assert "gone" in (record.last_error or "")
+    def hammer(offset: int) -> None:
+        for n in range(200):
+            state.commit("strm_a", receipt=f"evt_{offset}_{n}")
+
+    threads = [threading.Thread(target=hammer, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    receipts = state.stream_state("strm_a")["recent_event_ids"]
+    assert len(receipts) == 64
+    assert len(set(receipts)) == 64
+    assert json.loads((tmp_path / "s.json").read_text())["streams"]["strm_a"]
 
 
-def test_pause_and_remove(store):
-    store.upsert_subscription(
-        subscription_id="one",
-        event_name="webhook.received",
-        stream_id="strm",
-        target_kind="session",
-        target_ref="ses",
-    )
-    store.record_delivery("one", "evt", "cursor")
-    paused = store.pause_subscription("one")
-    assert paused is not None and paused.status == "stopped"
-    assert store.get_subscription("one").cursor == "cursor"
-
-    assert store.remove_subscription("one") is True
-    assert store.get_subscription("one") is None
-    assert store.receipt_seen("one", "evt") is False
+def test_in_memory_mode_writes_nothing(tmp_path):
+    state = JsonState(None)
+    state.load()
+    state.commit("strm_a", set_cursor=True, cursor="c1")
+    assert state.stream_state("strm_a")["cursor"] == "c1"
+    assert list(tmp_path.iterdir()) == []

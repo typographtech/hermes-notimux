@@ -1,23 +1,21 @@
-"""Hermes Agent platform plugin for notimux MCP Events.
+"""Hermes directory-plugin entry point for the notimux bridge.
 
-This root package is the Hermes directory-plugin entry point. The
-implementation lives in the installable ``notimux`` package beside it.
-Directory-plugin discovery loads ``tools.py`` separately for declared
-``provides_tools``, so this entry point registers only the platform there.
+The bridge registers exactly one platform and no tools. Hermes imports are
+kept inside ``notimux.adapter``, loaded lazily from ``register`` so the rest
+of the package stays importable without a Hermes process.
 """
 
 from __future__ import annotations
 
 if __package__:
-    from .notimux.adapter import register_platform, set_plugin_ctx
+    from .notimux.adapter import register_platform
 else:  # Direct pytest/import-path loading, where the root is not a package.
-    from notimux.adapter import register_platform, set_plugin_ctx
+    from notimux.adapter import register_platform
 
-__all__ = ["register", "register_platform", "set_plugin_ctx"]
+__all__ = ["register", "register_platform"]
 
 
 def register(ctx):
     """Hermes directory-plugin entry point."""
 
-    set_plugin_ctx(ctx)
     register_platform(ctx)

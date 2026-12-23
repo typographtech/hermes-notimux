@@ -1,13 +1,24 @@
 """Async notimux MCP Events client.
 
 The client speaks only the documented Streamable HTTP wire contract used by
-notimux: a modern stateless server/discover handshake, then events/list,
-events/poll, and events/stream. It opens no listener and makes only outbound
-requests to the configured notimux MCP endpoint.
+notimux: a modern stateless server/discover handshake, then tools/call
+(list_streams), events/poll, and events/stream. It opens no listener and makes
+only outbound requests to the configured notimux MCP endpoint.
+
+Reliability rules implemented here:
+
+- every poll request uses ``maxEvents=1`` so a response cursor is always a
+  single-occurrence admission watermark;
+- events/stream reads are bounded by the granted heartbeat: if no frame
+  arrives within twice the heartbeat (plus slack), the read fails instead of
+  hanging forever, and an idle stream can always be cancelled promptly;
+- redirects are never followed, so the bearer token cannot leak into a
+  redirect target, and no error path prints the token.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -17,13 +28,17 @@ import httpx
 from . import protocol
 from .protocol import (
     EventOccurrence,
-    EventTypeInfo,
     PollResult,
     ProtocolError,
     StreamFrame,
+    StreamInfo,
 )
 
 logger = logging.getLogger(__name__)
+
+# Idle slack added to twice the (requested or granted) heartbeat before an
+# SSE read is declared dead.
+IDLE_SLACK_S = 10.0
 
 
 class NotimuxClientError(RuntimeError):
@@ -37,6 +52,10 @@ class NotimuxJsonRpcError(NotimuxClientError):
         self.code = code
         self.data = data
         super().__init__(f"notimux JSON-RPC error {code}: {message}")
+
+
+class NotimuxStreamIdleError(NotimuxClientError):
+    """No SSE frame arrived within the heartbeat-bounded read deadline."""
 
 
 class NotimuxClient:
@@ -172,7 +191,7 @@ class NotimuxClient:
             try:
                 message = self._decode_single_message(response)
                 self._raise_jsonrpc_error(message)
-            except (NotimuxJsonRpcError, ProtocolError):
+            except NotimuxJsonRpcError:
                 raise
             except Exception:
                 pass
@@ -206,37 +225,40 @@ class NotimuxClient:
             )
         self._discovered = True
 
-    async def list_events(self) -> list[EventTypeInfo]:
+    async def list_streams(self) -> list[StreamInfo]:
+        """List the account's streams through the ``list_streams`` tool.
+
+        The tool never returns secret material. Unknown streams discovered
+        here are the operator's signal to configure them, never something the
+        bridge creates or modifies.
+        """
+
         message = await self._request_json(
-            protocol.METHOD_EVENTS_LIST, {}, timeout_s=15.0
+            protocol.METHOD_TOOLS_CALL,
+            {"name": "list_streams", "arguments": {}},
+            event_name="list_streams",
         )
         result = message.get("result")
-        if not isinstance(result, dict) or result.get("resultType") != "complete":
-            raise ProtocolError("events/list did not return a complete result")
-        events_raw = result.get("events", [])
-        if not isinstance(events_raw, list):
-            raise ProtocolError("events/list events must be an array")
-        events: list[EventTypeInfo] = []
-        for item in events_raw:
-            if not isinstance(item, dict):
-                raise ProtocolError("events/list entry must be an object")
-            name = item.get("name")
-            description = item.get("description", "")
-            delivery_raw = item.get("delivery", [])
-            if not isinstance(name, str):
-                raise ProtocolError("events/list entry has no name")
-            if not isinstance(description, str):
-                description = str(description)
-            if not isinstance(delivery_raw, list):
-                delivery: tuple[str, ...] = ()
-            else:
-                delivery = tuple(str(value) for value in delivery_raw)
-            events.append(
-                EventTypeInfo(
-                    name=name, description=description, delivery=delivery
-                )
-            )
-        return events
+        if not isinstance(result, dict):
+            raise ProtocolError("tools/call result must be an object")
+        streams_raw = None
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            streams_raw = structured.get("streams")
+        if streams_raw is None:
+            # Older servers mirror the payload as text content only.
+            for item in result.get("content", []):
+                if isinstance(item, dict) and item.get("type") == "text":
+                    try:
+                        mirrored = protocol.parse_sse_data(str(item.get("text", "")))
+                    except ProtocolError:
+                        continue
+                    if isinstance(mirrored.get("streams"), list):
+                        streams_raw = mirrored["streams"]
+                        break
+        if not isinstance(streams_raw, list):
+            raise ProtocolError("list_streams result has no streams array")
+        return [StreamInfo.from_mapping(item) for item in streams_raw]
 
     async def poll(
         self,
@@ -244,19 +266,18 @@ class NotimuxClient:
         event_name: str,
         stream_id: str,
         cursor: str | None,
-        max_events: int = 1,
     ) -> PollResult:
-        """Poll one event at a time so each cursor is an admission watermark.
+        """Poll exactly one event so the cursor is a single-admission watermark.
 
         notimux poll occurrences do not carry individual cursors; the response
         cursor belongs to the whole batch. Requesting one event per call keeps
-        the plugin's "advance only after accepted delivery" guarantee exact.
+        the bridge's "advance only after accepted delivery" guarantee exact.
         """
 
         params: dict[str, Any] = {
             "name": event_name,
             "arguments": {"stream": stream_id},
-            "maxEvents": max(1, int(max_events)),
+            "maxEvents": 1,
         }
         if cursor is not None and cursor != "":
             params["cursor"] = cursor
@@ -275,7 +296,14 @@ class NotimuxClient:
         cursor: str | None,
         heartbeat_ms: int = 30000,
     ) -> AsyncIterator[StreamFrame]:
-        """Open one long-lived events/stream request and yield decoded frames."""
+        """Open one long-lived events/stream request and yield decoded frames.
+
+        Reads are bounded: until the server grants a heartbeat, at most
+        ``2 * heartbeat_ms`` (plus slack) may pass without a frame; after the
+        ``active`` frame the granted heartbeat sets the deadline. A deadline
+        miss raises :class:`NotimuxStreamIdleError` so the caller can fall
+        back to polling instead of hanging on a silent connection.
+        """
 
         params: dict[str, Any] = {
             "name": event_name,
@@ -286,6 +314,7 @@ class NotimuxClient:
             params["cursor"] = cursor
         payload = self._payload(protocol.METHOD_EVENTS_STREAM, params)
 
+        idle_s = max(15.0, 2.0 * max(1000, int(heartbeat_ms)) / 1000.0 + IDLE_SLACK_S)
         timeout = httpx.Timeout(30.0, connect=10.0, read=None)
         try:
             async with self._client.stream(
@@ -302,7 +331,7 @@ class NotimuxClient:
                     try:
                         message = self._decode_single_message(response)
                         self._raise_jsonrpc_error(message)
-                    except (NotimuxJsonRpcError, ProtocolError):
+                    except NotimuxJsonRpcError:
                         raise
                     except Exception:
                         pass
@@ -318,8 +347,21 @@ class NotimuxClient:
                         f"notimux stream content type is not SSE: {content_type!r}"
                     )
 
+                line_iter = response.aiter_lines()
                 data_lines: list[str] = []
-                async for raw_line in response.aiter_lines():
+                while True:
+                    try:
+                        raw_line = await asyncio.wait_for(
+                            line_iter.__anext__(), timeout=idle_s
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise NotimuxStreamIdleError(
+                            f"notimux stream sent no frame for {idle_s:.0f}s "
+                            f"(heartbeat {idle_hint(heartbeat_ms)}ms)"
+                        ) from exc
+
                     line = raw_line.rstrip("\r")
                     if line == "":
                         if not data_lines:
@@ -328,6 +370,9 @@ class NotimuxClient:
                         data_lines = []
                         message = protocol.parse_sse_data(data)
                         frame = protocol.stream_frame_from_message(message)
+                        if frame.kind == "active" and frame.heartbeat_ms:
+                            granted_s = 2.0 * frame.heartbeat_ms / 1000.0 + IDLE_SLACK_S
+                            idle_s = max(idle_s, granted_s)
                         yield frame
                         if frame.kind == "final":
                             return
@@ -349,6 +394,10 @@ class NotimuxClient:
                     yield frame
         except httpx.HTTPError as exc:
             raise NotimuxClientError(f"notimux stream failed: {exc}") from exc
+
+
+def idle_hint(heartbeat_ms: int) -> int:
+    return max(1000, int(heartbeat_ms))
 
 
 def occurrence_from_stream_event(frame: StreamFrame) -> EventOccurrence:

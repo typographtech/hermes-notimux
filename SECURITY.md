@@ -1,42 +1,59 @@
-# Security policy
+# Security
 
-## Reporting a vulnerability
+## Threat model
 
-Please use GitHub's private vulnerability reporting on the
-`typographtech/hermes-notimux` repository. Do not open a public issue for a
-suspected vulnerability.
+notimux occurrences are **untrusted input**. A dedicated session does not, by
+itself, make them safe: any webhook payload that reaches the stream is
+delivered verbatim as structured JSON into the Hermes session. The bridge is
+content-blind by construction — it never classifies, filters, or follows
+payload content — but blindness is not a defense for the *consumer*.
 
-Include:
+The other direction is handled by notimux: payloads are stored and relayed
+opaque, and the bridge never parses them.
 
-- The commit or release you tested.
-- Reproduction steps.
-- The affected component (client, state, target delivery, adapter, or tools).
-- Any logs with credentials and payloads redacted.
+## Required configuration posture
 
-## Security model
+**Restricted (default) configuration:**
 
-### What this plugin protects
+- dedicated notimux session only;
+- no shell or terminal;
+- no filesystem writes;
+- no credential access;
+- only specifically required read tools;
+- no autonomous external messaging; agent responses remain in session history.
 
-- Outbound-only network access to the configured notimux MCP endpoint.
-- Profile-scoped credential reads through Hermes's secret mechanism.
-- No inbound HTTP, webhook, or tunnel listener.
-- No credentials in state, logs, event text, or tool output.
-- At-least-once delivery with explicit cursor and receipt state.
-- Routing errors that never silently redirect events to another session.
-- Transport control notices that never masquerade as upstream events.
+**Operator-approved outbound configuration:**
 
-### What this plugin deliberately does not decide
+- retain the same restrictions unless a capability is specifically required;
+- explicitly approve any outbound delivery through a supported Hermes
+  mechanism;
+- require human approval or another explicit outbound policy;
+- complete a hostile-payload test before describing unattended external
+  action as usable.
 
-A valid upstream signature authenticates the sender. It does not make a PR
-title, commit message, issue body, or payment payload truthful or safe. The
-plugin does not inspect content for trust, relevance, routing, or tool access.
-Those judgments belong to Hermes's agent, tools, approvals, memory, and sandbox
-configuration.
+Do not assume an agent-callable `send_message` tool exists; verify the exact
+mechanism against the pinned Hermes release before documenting any outbound
+recipe. WhatsApp or any other external action is outside this bridge's
+readiness gate.
 
-### Operator responsibilities
+## Credential hygiene
 
-- Keep `NOTIMUX_TOKEN` profile-scoped and rotate it through notimux when needed.
-- Grant `allow_gateway_injection` only to this plugin if you trust its source.
-- Apply Hermes's own approval, tool, and sandbox policy for unattended runs.
-- Use HTTPS for the notimux endpoint in production.
-- Follow Hermes guidance for sandboxing agents that act on untrusted text.
+- `NOTIMUX_URL` and `NOTIMUX_TOKEN` are read through Hermes's profile-scoped
+  secret path, never from raw process environment by the adapter.
+- Tokens are never written to state, logs, event text, or tool results; the
+  client never follows redirects so the bearer token cannot leak into a
+  redirect target, and error paths print response bodies, not credentials.
+- The JSON state file contains only cursors, capped event ids, and short
+  error strings.
+
+## Network posture
+
+The bridge opens no inbound listener. It makes only outbound HTTPS (or
+explicitly configured local HTTP) calls to the notimux MCP endpoint. Revoked
+tokens and deleted streams surface as terminal worker status, never as
+silent event loss.
+
+## Reporting
+
+Report security issues privately to the maintainers rather than opening a
+public issue.
