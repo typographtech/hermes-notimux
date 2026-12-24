@@ -62,6 +62,15 @@ safely and resumably, it does not belong here.
   silently drop events.
 - Never hold the admission lock across agent execution; it covers only the
   admission call and the small state commits.
+- Prefer the runner's durable session FIFO (`admit_route_wake`) over the
+  adapter receipt when one serves the scope; treat `handle_message()`'s
+  `_gateway_accepted` receipt as the fallback and never as proof of
+  durability. An admission during a gateway drain is a refusal, not
+  delivery. Raised admission refusals are retried, never terminal crashes.
+- Admission retries are bounded per event (`max_retries`, default 50,
+  operator-tunable via `NOTIMUX_MAX_RETRIES`). When the budget trips, the
+  worker stops loudly and the occurrence stays unacknowledged in notimux's
+  durable log — never advance the cursor past it, never call that delivery.
 - No plugin tools, no subscription management, no stream creation, no
   filtering, no digests, no multi-profile claims, no second outbox. If a
   restart-durable admission gap appears, stop and report it; do not hide it

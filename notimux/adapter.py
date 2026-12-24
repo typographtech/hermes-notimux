@@ -79,6 +79,7 @@ def _env_enablement() -> dict[str, Any] | None:
             ("NOTIMUX_URL", "url", None),
             ("NOTIMUX_TOKEN", "token", None),
             ("NOTIMUX_STREAMS", "streams", None),
+            ("NOTIMUX_MAX_RETRIES", "max_retries", int),
         )
     )
 
@@ -109,6 +110,18 @@ def _build_adapter_class() -> type:
                     "bridge release; all-stream discovery comes later"
                 )
             self.stream_id = streams[0]
+            try:
+                max_retries_raw = extra_or_secret(
+                    extra, "max_retries", "NOTIMUX_MAX_RETRIES"
+                )
+                self.max_retries = max(1, int(max_retries_raw or 50))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "[%s] invalid NOTIMUX_MAX_RETRIES %r; using 50",
+                    self.name,
+                    max_retries_raw,
+                )
+                self.max_retries = 50
 
             self.client: NotimuxClient | None = None
             self.state: JsonState | None = None
@@ -176,6 +189,7 @@ def _build_adapter_class() -> type:
                     state=self.state,
                     stream_id=self.stream_id,
                     admit=self._admit,
+                    max_retries=self.max_retries,
                 )
                 self.worker_task = asyncio.create_task(
                     self.worker.run(), name=f"notimux:{self.stream_id}"
@@ -252,12 +266,25 @@ def _build_adapter_class() -> type:
         async def _admit(self, *, text: str, message_id: str, raw: dict[str, Any]) -> bool:
             """One admission attempt into the dedicated notimux session.
 
-            The construction is the plan's preferred one: the authenticated
-            notimux service marked ``trusted_inbound`` where supported,
-            ``allow_gateway_control=False`` so payload text cannot invoke
-            commands, and never ``internal=True``, so the normal durable
-            admission path owns the event. The observed signals are logged so
-            the manual restart gate can verify restart-durable ownership.
+            Two tiers, most durable first:
+
+            1. When a runner is present, commit through
+               ``gateway.session_automation.admit_route_wake`` — the session
+               authority's durable FIFO. The row survives an owner restart,
+               runs exactly once, and never interrupts an admitted turn.
+               ``request_id`` is the occurrence's id, so authority-level
+               replay dedupe stacks on top of local receipt dedup. ``False``
+               means no authority serves this scope or the route has no
+               committed turn yet (a virgin session) — exactly the case the
+               plain adapter path handles correctly.
+            2. Otherwise: ``handle_message()`` with the documented
+               ``_gateway_accepted`` receipt and the gateway's drain-window
+               checks (via ``gateway.wake.admit_internal_event`` where
+               importable — an admission during a drain is discarded, so it
+               must refuse rather than be counted as delivery).
+
+            Refusals raise and the worker classifies them; payloads ride the
+            event only and are never logged.
             """
 
             source = self.build_source(
@@ -267,20 +294,93 @@ def _build_adapter_class() -> type:
                 user_id="notimux",
                 user_name="Notimux",
             )
-            # Payloads (text/raw) ride the event only; they are never logged.
-            event = self._build_event(source, text, message_id, raw)
-            result = await self.handle_message(event)
-            accepted = getattr(event, "_gateway_accepted", False) is True
+            metadata = {
+                "notification_category": (
+                    "diagnostic" if raw.get("kind") == "notimux.control" else "result"
+                )
+            }
+
+            runner = getattr(self, "gateway_runner", None)
+            if runner is not None:
+                try:
+                    from gateway.session_automation import admit_route_wake
+                except ImportError:  # pragma: no cover - older Hermes cores
+                    admit_route_wake = None
+                if admit_route_wake is not None:
+                    committed = await admit_route_wake(
+                        runner,
+                        self,
+                        source,
+                        text,
+                        "notimux-bridge",
+                        metadata,
+                        request_id=message_id,
+                    )
+                    if committed:
+                        logger.info(
+                            "[%s] admission of %s: committed to the durable "
+                            "session FIFO",
+                            self.name,
+                            message_id,
+                        )
+                        return True
+                    logger.info(
+                        "[%s] admission of %s: no authority route (virgin "
+                        "session); using the adapter receipt path",
+                        self.name,
+                        message_id,
+                    )
+
+            event = self._build_event(source, text, message_id, raw, metadata)
+            try:
+                try:
+                    from gateway.wake import admit_internal_event
+                except ImportError:  # pragma: no cover - older Hermes cores
+                    admit_internal_event = None
+                if admit_internal_event is not None:
+                    # Raises on refusal and on either drain window; never
+                    # returns acceptance for a discarded event.
+                    await admit_internal_event(self, event)
+                else:
+                    if self._runner_draining():
+                        raise RuntimeError(
+                            "gateway is draining; retry after restart"
+                        )
+                    await self.handle_message(event)
+                    if self._runner_draining():
+                        raise RuntimeError(
+                            "gateway began draining during admission; "
+                            "retry after restart"
+                        )
+                    if getattr(event, "_gateway_accepted", False) is not True:
+                        return False
+            except Exception as exc:
+                reason = getattr(exc, "reason", None) or type(exc).__name__
+                logger.warning(
+                    "[%s] admission of %s refused (%s)",
+                    self.name,
+                    message_id,
+                    reason,
+                )
+                raise
             logger.info(
-                "[%s] admission of %s: accepted=%s handle_result=%r",
+                "[%s] admission of %s: accepted (adapter receipt)",
                 self.name,
                 message_id,
-                accepted,
-                result,
             )
-            return accepted
+            return True
 
-        def _build_event(self, source, text, message_id, raw):
+        def _runner_draining(self) -> bool:
+            """The gateway is draining: new work is discarded, so admission
+            must refuse rather than be counted as delivery. Mirrors
+            ``gateway.wake._runner_draining``."""
+
+            return (
+                getattr(getattr(self, "gateway_runner", None), "_draining", False)
+                is True
+            )
+
+        def _build_event(self, source, text, message_id, raw, metadata=None):
             from gateway.platforms.event import MessageEvent, MessageType
 
             kwargs: dict[str, Any] = dict(
@@ -291,6 +391,8 @@ def _build_adapter_class() -> type:
                 message_id=message_id,
                 allow_gateway_control=False,
             )
+            if metadata is not None:
+                kwargs["metadata"] = metadata
             try:
                 supported = {
                     field.name for field in dataclasses.fields(MessageEvent)

@@ -57,6 +57,13 @@ BACKOFF_MIN_S = 1.0
 BACKOFF_MAX_S = 30.0
 RECOVERY_COOLDOWN_S = 60.0
 
+# Mirrors gateway.wake.PERMANENT_REFUSAL_REASONS upstream: a refusal with one
+# of these reasons is final for the message, not something backoff can fix.
+PERMANENT_REFUSAL_REASONS = frozenset({"not_found", "invalid_params"})
+
+# Default per-event admission retry budget before the worker stops loudly.
+DEFAULT_MAX_RETRIES = 50
+
 
 class StreamWorker:
     """Drives one stream from one cursor into one admission callback."""
@@ -73,6 +80,7 @@ class StreamWorker:
         transport: str = "auto",
         heartbeat_ms: int = 30000,
         recovery_cooldown_s: float = RECOVERY_COOLDOWN_S,
+        max_retries: int = DEFAULT_MAX_RETRIES,
     ):
         self.client = client
         self.state = state
@@ -82,6 +90,7 @@ class StreamWorker:
         self.transport = transport if transport in {"auto", "stream", "poll"} else "auto"
         self.heartbeat_ms = max(1000, int(heartbeat_ms))
         self.recovery_cooldown_s = max(1.0, float(recovery_cooldown_s))
+        self.max_retries = max(1, int(max_retries))
         self._admission_lock = admission_lock or asyncio.Lock()
 
         self.cursor: str | None = None
@@ -93,6 +102,10 @@ class StreamWorker:
         self._admitted = 0
         self._last_frame_at: float | None = None
         self._stopped = asyncio.Event()
+        # Per-event admission refusal counts, keyed by message id (an
+        # occurrence's eventId or a control notice's id). A key exists only
+        # while its event is currently being retried; acceptance removes it.
+        self._refusal_counts: dict[str, int] = {}
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -111,6 +124,7 @@ class StreamWorker:
             "cursor": self.cursor,
             "admitted_events": self._admitted,
             "consecutive_failures": self._failures,
+            "admission_retries": dict(self._refusal_counts),
             "last_error": self._last_error,
             "terminal": self._terminal,
             "last_frame_at": self._last_frame_at,
@@ -399,16 +413,17 @@ class StreamWorker:
             "occurrence": occurrence.to_mapping(),
         }
         async with self._admission_lock:
-            accepted = await self.admit(text=text, message_id=occurrence.event_id,
-                                       raw=raw)
-            if not accepted:
-                self._refusals += 1
-                logger.info(
-                    "notimux: stream %s admission refused for %s (attempt %d)",
-                    self.stream_id,
-                    occurrence.event_id,
-                    self._refusals,
+            try:
+                accepted = await self.admit(
+                    text=text, message_id=occurrence.event_id, raw=raw
                 )
+            except Exception as exc:
+                # Admission refusals raise (AuthorityRefusal, WakeNotAccepted,
+                # drain guards). They are never worker crashes.
+                self._admission_exception(occurrence.event_id, exc)
+                return False
+            if not accepted:
+                self._admission_refused(occurrence.event_id, None)
                 return False
             try:
                 self.state.commit(self.stream_id, receipt=occurrence.event_id)
@@ -419,7 +434,7 @@ class StreamWorker:
                 self._record_error(f"receipt persist failed: {exc}", terminal=False)
                 return False
         self._admitted += 1
-        self._refusals = 0
+        self._refusal_counts.pop(occurrence.event_id, None)
         self._note_receipt(occurrence.event_id)
         return True
 
@@ -441,8 +456,13 @@ class StreamWorker:
         if detail is not None:
             raw["detail"] = detail
         async with self._admission_lock:
-            accepted = await self.admit(text=text, message_id=control_id, raw=raw)
+            try:
+                accepted = await self.admit(text=text, message_id=control_id, raw=raw)
+            except Exception as exc:
+                self._admission_exception(control_id, exc)
+                return False
             if not accepted:
+                self._admission_refused(control_id, None)
                 return False
             try:
                 self.state.commit(
@@ -454,6 +474,7 @@ class StreamWorker:
             except StateError as exc:
                 self._record_error(f"control persist failed: {exc}", terminal=False)
                 return False
+        self._refusal_counts.pop(control_id, None)
         self._note_receipt(control_id)
         if set_cursor and cursor is not None:
             self.cursor = cursor
@@ -488,7 +509,57 @@ class StreamWorker:
 
     # -- failure bookkeeping ----------------------------------------------
 
-    _refusals = 0
+    def _admission_exception(self, message_id: str, exc: Exception) -> None:
+        """Classify one raised admission refusal.
+
+        Permanent refusal reasons (mirroring gateway.wake upstream) stop the
+        worker at once: backoff cannot fix them. Anything else is counted
+        toward the per-event retry budget.
+        """
+
+        reason = str(getattr(exc, "reason", None) or type(exc).__name__)
+        if bool(getattr(exc, "permanent", False)) or reason in PERMANENT_REFUSAL_REASONS:
+            self._record_error(
+                f"admission refused permanently ({reason}) for {message_id}; "
+                "occurrence remains unacknowledged",
+                terminal=True,
+            )
+            return
+        self._admission_refused(message_id, reason)
+
+    def _admission_refused(self, message_id: str, reason: str | None) -> None:
+        """Count one admission refusal for one message id.
+
+        When the per-event budget is exhausted the worker stops loudly: the
+        occurrence is NOT dropped and the cursor does NOT advance — it stays
+        unacknowledged in notimux's durable log and the operator decides.
+        """
+
+        count = self._refusal_counts.get(message_id, 0) + 1
+        self._refusal_counts[message_id] = count
+        if count >= self.max_retries:
+            logger.error(
+                "notimux: stream %s admission limit reached for %s after %d "
+                "attempts (%s); occurrence remains unacknowledged",
+                self.stream_id,
+                message_id,
+                count,
+                reason or "refused",
+            )
+            self._record_error(
+                f"admission limit reached for {message_id} after {count} "
+                f"attempts; occurrence remains unacknowledged",
+                terminal=True,
+            )
+            return
+        logger.info(
+            "notimux: stream %s admission refused for %s (attempt %d/%d%s)",
+            self.stream_id,
+            message_id,
+            count,
+            self.max_retries,
+            f": {reason}" if reason else "",
+        )
 
     def _record_failure(self, message: str) -> None:
         self._failures += 1

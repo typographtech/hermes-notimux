@@ -23,3 +23,10 @@ requires_env:
       owned streams arrives with the multi-stream release.
     prompt: "notimux stream id"
     password: false
+optional_env:
+  - name: NOTIMUX_MAX_RETRIES
+    description: >
+      Per-event admission retry budget before the worker stops loudly with
+      the occurrence still unacknowledged (default 50).
+    prompt: "Maximum admission retries per event"
+    password: false

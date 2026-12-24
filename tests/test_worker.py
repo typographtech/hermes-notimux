@@ -197,10 +197,7 @@ def make_worker(client, state, admit, **kwargs):
     kwargs.setdefault("recovery_cooldown_s", 1.0)
     return StreamWorker(
         client=client, state=state, stream_id=STREAM, admit=admit, **kwargs
-    )
-
-
-# -- cursor and admission ---------------------------------------------------
+    )# -- cursor and admission ---------------------------------------------------
 
 
 async def test_null_cursor_handshake_starts_at_tail(tmp_path):
@@ -612,3 +609,145 @@ async def test_stream_terminated_is_terminal_with_control_notice(tmp_path):
     assert worker.terminal
     assert any(call.startswith("notimux.control.terminated") for call in admit.calls)
     assert worker.cursor == "c1"
+
+
+# -- bounded admission retries ----------------------------------------------
+
+
+async def test_refusal_limit_terminal_stops_worker(tmp_path):
+    """A persistently refused occurrence must not retry forever: past the
+    per-event budget the worker stops loudly, the cursor never advances, and
+    the occurrence stays unacknowledged in notimux."""
+
+    state = JsonState(tmp_path / "s.json")
+    state.load()
+    evt = event_occurrence("evt_1")
+    repeated = poll_result(events=[evt], cursor="c2")
+    client = FakeClient(polls=[poll_result(cursor="c1")] + [repeated] * 10)
+    admit = FakeAdmission()
+    admit.refuse_all = True
+    worker = make_worker(client, state, admit, max_retries=3)
+
+    await drive(worker, lambda: worker.terminal)
+
+    assert admit.calls.count("evt_1") == 3  # exactly the budget, then stop
+    snapshot = state.stream_state(STREAM)
+    assert snapshot["cursor"] == "c1"  # never advanced past it
+    assert snapshot["recent_event_ids"] == []
+    assert "evt_1" in (snapshot["last_error"] or "")
+    assert "unacknowledged" in (snapshot["last_error"] or "")
+    assert worker.status()["admission_retries"] == {"evt_1": 3}
+
+
+async def test_refusal_counts_are_per_event_and_clear_on_acceptance(tmp_path):
+    """The budget is per event id, not a global counter, and a successful
+    admission clears the count for that event."""
+
+    state = JsonState(tmp_path / "s.json")
+    state.load()
+    evt_1 = event_occurrence("evt_1")
+    evt_2 = event_occurrence("evt_2")
+    client = FakeClient(
+        polls=[
+            poll_result(cursor="c1"),
+            poll_result(events=[evt_1], cursor="c2"),  # refused once
+            poll_result(events=[evt_1], cursor="c2"),  # admitted
+            poll_result(events=[evt_2], cursor="c3"),  # refused once
+            poll_result(events=[evt_2], cursor="c3"),  # admitted
+        ]
+    )
+    admit = BusyThenFree(refuse_first={"evt_1": 1, "evt_2": 1})
+    worker = make_worker(client, state, admit, max_retries=2)
+
+    def both_admitted():
+        receipts = state.stream_state(STREAM)["recent_event_ids"]
+        return "evt_1" in receipts and "evt_2" in receipts
+
+    await drive(worker, both_admitted)
+
+    # Two total refusals would trip a global counter of 2; per-event counts
+    # and acceptance clearing keep the worker healthy.
+    assert not worker.terminal
+    assert worker._refusal_counts == {}
+    assert state.stream_state(STREAM)["cursor"] == "c3"
+
+
+class _PermanentRefusal(Exception):
+    reason = "not_found"
+
+
+class _RaisingAdmission:
+    def __init__(self, exc):
+        self.exc = exc
+        self.calls: list[str] = []
+        self.raise_first = 0
+
+    async def __call__(self, *, text: str, message_id: str, raw: dict) -> bool:
+        self.calls.append(message_id)
+        if len(self.calls) <= self.raise_first:
+            raise self.exc
+        return True
+
+
+async def test_permanent_refusal_stops_worker_immediately(tmp_path):
+    """A refusal reason that backoff cannot fix (not_found, invalid_params)
+    terminal-stops on the first attempt instead of burning the budget."""
+
+    state = JsonState(tmp_path / "s.json")
+    state.load()
+    evt = event_occurrence("evt_1")
+    repeated = poll_result(events=[evt], cursor="c2")
+    client = FakeClient(polls=[poll_result(cursor="c1")] + [repeated] * 3)
+    admit = _RaisingAdmission(_PermanentRefusal("session gone"))
+    admit.raise_first = 10  # every attempt raises
+    worker = make_worker(client, state, admit)
+
+    await drive(worker, lambda: worker.terminal)
+
+    assert admit.calls == ["evt_1"]  # one attempt only
+    assert "not_found" in (state.stream_state(STREAM)["last_error"] or "")
+    assert state.stream_state(STREAM)["cursor"] == "c1"
+
+
+async def test_transient_admission_exception_retries_then_recovers(tmp_path):
+    """Raised refusals (drain windows, session_busy, queue_full) are counted
+    toward the budget and retried; the worker neither crashes nor stops."""
+
+    state = JsonState(tmp_path / "s.json")
+    state.load()
+    evt = event_occurrence("evt_1")
+    client = FakeClient(
+        polls=[poll_result(cursor="c1")] + [poll_result(events=[evt], cursor="c2")] * 5
+    )
+    admit = _RaisingAdmission(RuntimeError("gateway is draining"))
+    admit.raise_first = 2
+    worker = make_worker(client, state, admit, max_retries=5)
+
+    def admitted():
+        return "evt_1" in state.stream_state(STREAM)["recent_event_ids"]
+
+    await drive(worker, admitted)
+
+    assert admit.calls.count("evt_1") == 3  # two raised refusals, then accepted
+    assert not worker.terminal
+    assert state.stream_state(STREAM)["cursor"] == "c2"
+    assert worker._refusal_counts == {}
+
+
+async def test_control_refusal_is_capped_identically(tmp_path):
+    """A refused truncation control is bounded by the same per-event budget."""
+
+    state = JsonState(tmp_path / "s.json")
+    state.load()
+    truncated = poll_result(cursor="c2", truncated=True)
+    client = FakeClient(polls=[poll_result(cursor="c1")] + [truncated] * 6)
+    admit = FakeAdmission()
+    admit.refuse_all = True
+    worker = make_worker(client, state, admit, max_retries=2)
+
+    await drive(worker, lambda: worker.terminal)
+
+    control_id = "notimux.control.truncated.c2"
+    assert admit.calls.count(control_id) == 2
+    assert state.stream_state(STREAM)["cursor"] == "c1"
+    assert control_id in (state.stream_state(STREAM)["last_error"] or "")

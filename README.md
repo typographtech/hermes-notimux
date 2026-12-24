@@ -82,11 +82,19 @@ revocation, deletion, idle shutdown.
 
 ## Known boundary
 
-The commit boundary assumes Hermes admission is restart-durable. That
-assumption is validated live (clean restart and `SIGKILL` with an occurrence
-pending behind a busy session), not by mocks. If a pinned Hermes release
-cannot provide it, the bridge's guarantee is void and the gap is reported —
-never papered over with a second local outbox.
+Admission goes through the runner's durable session FIFO
+(`admit_route_wake`) wherever one serves the scope — queued admissions
+survive an owner restart and run exactly once — and falls back to
+`handle_message()`'s `_gateway_accepted` receipt on a virgin route. That
+receipt is queue-time admission at best, so the restart-durability
+assumption is still validated live (clean restart and `SIGKILL` with an
+occurrence pending behind a busy session), not by mocks. If a pinned
+Hermes release cannot provide it, the bridge's guarantee is void and the
+gap is reported — never papered over with a second local outbox.
+
+Admission refusals are bounded: per event, at most `NOTIMUX_MAX_RETRIES`
+attempts (default 50) before the worker stops loudly with the occurrence
+still unacknowledged in notimux's durable log and the cursor frozen.
 
 ## Retiring the bridge
 
