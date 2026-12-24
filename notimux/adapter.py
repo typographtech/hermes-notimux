@@ -122,15 +122,19 @@ def _build_adapter_class() -> type:
         def _state_path(self) -> Path:
             """The bridge's JSON state file, inside Hermes plugin storage.
 
-            ``plugin_db`` is the documented profile-scoped plugin storage
-            helper; the bridge keeps a single JSON document beside it instead
-            of a database. Confirm this location against the pinned Hermes
-            release during the manual validation gate.
+            ``plugin_data_dir`` is the documented profile-scoped per-plugin
+            data directory (``<hermes home>/plugin-data/<name>/``, created
+            and profile-resolved by Hermes, deliberately separate from the
+            install dir so ``plugins update``/``remove`` never wipes state).
+            The module's own docstring shows this exact
+            ``plugin_data_dir(name) / "state.json"`` convention. Note that
+            the sibling ``plugin_db`` helper returns an open sqlite3
+            connection, not a path.
             """
 
-            from plugins.plugin_storage import plugin_db
+            from plugins.plugin_storage import plugin_data_dir
 
-            return Path(plugin_db("notimux")).parent / "notimux-state.json"
+            return plugin_data_dir("notimux") / "notimux-state.json"
 
         async def connect(self, *, is_reconnect: bool = False) -> bool:
             if not self.url or not self.token:
